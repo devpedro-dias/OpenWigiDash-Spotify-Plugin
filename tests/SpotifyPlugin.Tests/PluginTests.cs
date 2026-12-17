@@ -271,3 +271,26 @@ public class BrowseTests
         }
     }
 }
+
+public class GestureTests
+{
+    private static readonly TimeSpan Long = TimeSpan.FromHours(1);
+
+    [Theory]
+    [InlineData(0, 0, 0, BrowseGestureKind.Tap)]          // parado
+    [InlineData(5, -6, 8, BrowseGestureKind.Tap)]         // tremidinha do dedo
+    [InlineData(0, -80, 80, BrowseGestureKind.Next)]      // dedo para cima: próxima página
+    [InlineData(0, 70, 70, BrowseGestureKind.Prev)]       // para baixo: anterior
+    [InlineData(-90, 10, 90, BrowseGestureKind.Next)]     // para a esquerda: próxima
+    [InlineData(2, 3, 40, BrowseGestureKind.Ignore)]      // foi e voltou: não toca a música
+    [InlineData(20, -20, 28, BrowseGestureKind.Ignore)]   // diagonal curta: não toca a música
+    public void Arrastar_nao_vira_toque(float dx, float dy, float moved, BrowseGestureKind expected) =>
+        Assert.Equal(expected, BrowseGesture.Classify(dx, dy, moved, 1f, Long));
+
+    [Fact]
+    public void Toque_logo_depois_de_deslizar_e_ignorado()
+    {
+        Assert.Equal(BrowseGestureKind.Ignore, BrowseGesture.Classify(0, 0, 0, 1f, TimeSpan.FromMilliseconds(200)));
+        Assert.Equal(BrowseGestureKind.Tap, BrowseGesture.Classify(0, 0, 0, 1f, TimeSpan.FromMilliseconds(800)));
+    }
+}

@@ -626,6 +626,10 @@ public sealed class ShortcutInstance : SpotifyInstanceBase
     private int _hitArg = -1;
     private bool _shuffle;
     private int _busy;
+    private int _downX, _downY;           // onde o dedo encostou
+    private float _moved;                  // o quanto ele andou desde então
+    private (BrowseHit Hit, int Arg) _downHit;
+    private DateTimeOffset _swipedAt;      // última troca de página por deslizar
 
     public ShortcutInstance(IWidgetContext context) : base(context) =>
         _ = LoopAsync(TimeSpan.FromSeconds(5), () => Task.CompletedTask);
@@ -790,21 +794,34 @@ public sealed class ShortcutInstance : SpotifyInstanceBase
         var st = _browse!;
         var layout = LayoutFor(st);
         var (hit, arg) = layout.HitTest(touch.X, touch.Y, st);
+        var now = Context.Host.Time.GetUtcNow();
+        if (touch.Kind != TouchKind.PressStarted)
+            _moved = Math.Max(_moved, MathF.Sqrt(MathF.Pow(touch.X - _downX, 2) + MathF.Pow(touch.Y - _downY, 2)));
         switch (touch.Kind)
         {
             case TouchKind.PressStarted:
+                (_downX, _downY, _moved, _downHit) = (touch.X, touch.Y, 0, (hit, arg));
                 (_hit, _hitArg) = (hit, arg);
                 Context.RequestRender();
+                return;
+            case TouchKind.PressProgress:
+                if (_hit != BrowseHit.None && BrowseGesture.IsDrag(_moved, layout.S))
+                {
+                    (_hit, _hitArg) = (BrowseHit.None, -1); // arrastando: a linha não fica "apertada"
+                    Context.RequestRender();
+                }
                 return;
             case TouchKind.PressEnded:
                 (_hit, _hitArg) = (BrowseHit.None, -1);
                 Context.RequestRender();
                 return;
             case TouchKind.SwipeLeft or TouchKind.SwipeUp when st.Menu == BrowseMenu.None:
+                _swipedAt = now;
                 if (st.PageIndex < layout.Pages - 1)
                     Show(st with { PageIndex = st.PageIndex + 1 });
                 return;
             case TouchKind.SwipeRight or TouchKind.SwipeDown when st.Menu == BrowseMenu.None:
+                _swipedAt = now;
                 if (st.PageIndex > 0)
                     Show(st with { PageIndex = st.PageIndex - 1 });
                 return;
@@ -812,6 +829,25 @@ public sealed class ShortcutInstance : SpotifyInstanceBase
                 break;
             default:
                 return;
+        }
+
+        // Rolar não pode virar "tocar música": dedo que andou conta como deslizar, e toque logo depois de trocar de
+        // página é ignorado.
+        if (st.Menu == BrowseMenu.None)
+        {
+            var gesture = BrowseGesture.Classify(touch.X - _downX, touch.Y - _downY, _moved, layout.S, now - _swipedAt);
+            if (gesture != BrowseGestureKind.Tap)
+            {
+                if (gesture == BrowseGestureKind.Next && st.PageIndex < layout.Pages - 1)
+                    Show(st with { PageIndex = st.PageIndex + 1 });
+                else if (gesture == BrowseGestureKind.Prev && st.PageIndex > 0)
+                    Show(st with { PageIndex = st.PageIndex - 1 });
+                if (gesture is BrowseGestureKind.Next or BrowseGestureKind.Prev)
+                    _swipedAt = now;
+                return;
+            }
+            if (hit == BrowseHit.Row && _downHit != (hit, arg))
+                return; // começou em outra linha: não é um toque nesta música
         }
 
         switch (hit)

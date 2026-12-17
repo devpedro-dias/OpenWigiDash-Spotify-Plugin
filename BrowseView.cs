@@ -173,6 +173,33 @@ public static class BrowseLogic
     }
 }
 
+public enum BrowseGestureKind { Tap, Ignore, Next, Prev }
+
+/// <summary>Separa "rolar" de "tocar numa música" pelo caminho do dedo.</summary>
+public static class BrowseGesture
+{
+    /// <summary>Andou mais que isso (em pixels na escala 1): é arrastar, não tocar.</summary>
+    public const float Slop = 14;
+
+    /// <summary>Por quanto tempo, depois de trocar de página deslizando, um toque é ignorado.</summary>
+    public static readonly TimeSpan AfterSwipe = TimeSpan.FromMilliseconds(600);
+
+    public static bool IsDrag(float moved, float scale) => moved > Slop * scale;
+
+    public static BrowseGestureKind Classify(float dx, float dy, float moved, float scale, TimeSpan sinceSwipe)
+    {
+        if (sinceSwipe >= TimeSpan.Zero && sinceSwipe < AfterSwipe)
+            return BrowseGestureKind.Ignore;
+        if (!IsDrag(Math.Max(moved, MathF.Sqrt(dx * dx + dy * dy)), scale))
+            return BrowseGestureKind.Tap;
+        // Arrastou: se foi um movimento claro, troca de página (dedo para cima/esquerda = próxima); senão só ignora.
+        var (main, other) = Math.Abs(dy) >= Math.Abs(dx) ? (dy, dx) : (dx, dy);
+        if (Math.Abs(main) < 30 * scale || Math.Abs(main) < Math.Abs(other) * 1.2f)
+            return BrowseGestureKind.Ignore;
+        return main < 0 ? BrowseGestureKind.Next : BrowseGestureKind.Prev;
+    }
+}
+
 /// <summary>Onde fica cada parte da tela. O mesmo cálculo serve para desenhar e para achar o toque.</summary>
 public sealed class BrowseLayout
 {
