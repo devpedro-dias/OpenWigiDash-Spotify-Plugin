@@ -16,7 +16,7 @@ public enum Glyph
 }
 
 /// <summary>Desenho dos widgets com System.Drawing, entregue ao host em BGRA.</summary>
-public static class Renderer
+public static partial class Renderer
 {
     public static readonly Color Background = Color.FromArgb(18, 18, 18);
     public static readonly Color Card = Color.FromArgb(32, 32, 32);

@@ -586,6 +586,12 @@ public sealed record ShortcutOptions
     public string? Subtitle { get; init; }
     public string? ImageUrl { get; init; }
     public bool Shuffle { get; init; }
+
+    /// <summary>Como a tela da playlist/álbum mostra as músicas (List, Compact, Grid).</summary>
+    public string? View { get; init; }
+
+    /// <summary>Como a tela do artista mostra os lançamentos.</summary>
+    public string? ArtistView { get; init; }
 }
 
 public sealed class ShortcutWidget : SpotifyWidgetBase
@@ -614,10 +620,12 @@ public sealed class ShortcutInstance : SpotifyInstanceBase
     private const string Key = "shortcut";
     private bool _pressed;
     private bool _fullscreen;
-    private OverlayState? _overlay;
-    private readonly Stack<OverlayState> _back = new(); // listas anteriores (artista → álbum)
-    private Hit _listPressed;
-    private int _pressedRow = -1;
+    private BrowseState? _browse;
+    private readonly Stack<BrowseState> _back = new(); // telas anteriores (artista → álbum)
+    private BrowseHit _hit;
+    private int _hitArg = -1;
+    private bool _shuffle;
+    private int _busy;
 
     public ShortcutInstance(IWidgetContext context) : base(context) =>
         _ = LoopAsync(TimeSpan.FromSeconds(5), () => Task.CompletedTask);
@@ -638,18 +646,16 @@ public sealed class ShortcutInstance : SpotifyInstanceBase
         Context.RequestRender();
     }
 
-    private bool PlayingThis => Options.Uri is { } uri && Account.Player is { } p &&
-                                (p.ContextUri == uri || p.Track?.Uri == uri || (p.ContextUri is null && Account.LastStartedUri == uri) ||
-                                 (SpotifyAccount.IsLiked(uri) && p.ContextUri is not null && p.ContextUri == Account.LikedContextUri));
+    private bool PlayingThis => Options.Uri is { } uri && IsPlayingContext(uri);
+
+    private bool IsPlayingContext(string uri) => Account.Player is { } p &&
+        (p.ContextUri == uri || p.Track?.Uri == uri || (p.ContextUri is null && Account.LastStartedUri == uri) ||
+         (SpotifyAccount.IsLiked(uri) && p.ContextUri is not null && p.ContextUri == Account.LikedContextUri));
 
     public override ValueTask<WidgetFrame> RenderAsync(RenderReason reason, CancellationToken cancellationToken)
     {
-        if (_overlay is { } overlay)
-        {
-            var view = new PlayerView(Session.Current, Context.Host.Time.GetUtcNow(), default, _listPressed, false, null, null, true, true,
-                overlay with { Items = MarkPlaying(overlay.Items) }, _pressedRow, Toast);
-            return ValueTask.FromResult(Renderer.RenderNowPlaying(Context.PixelSize, Context.Theme, view));
-        }
+        if (_browse is { } browse)
+            return ValueTask.FromResult(Renderer.RenderBrowse(Context.PixelSize, Context.Theme, Frame(browse)));
         var o = Options;
         var image = ImageCache.Shared.Get(o.ImageUrl);
         var playing = PlayingThis;
@@ -657,11 +663,11 @@ public sealed class ShortcutInstance : SpotifyInstanceBase
             o.Subtitle, image, playing, playing && Account.Player?.IsPlaying != true, _pressed, Toast));
     }
 
-    /// <summary>A música tocando agora fica verde na lista, como no Spotify.</summary>
-    private IReadOnlyList<ListItem>? MarkPlaying(IReadOnlyList<ListItem>? items)
+    private BrowseFrame Frame(BrowseState st)
     {
-        var current = Account.Player?.Track?.Uri;
-        return items?.Select(i => i.Kind == "track" && (i.Id == current) != i.Active ? i with { Active = i.Id == current } : i).ToList();
+        var playing = IsPlayingContext(st.Uri);
+        var shuffle = playing ? Account.Player?.Shuffle == true : _shuffle;
+        return new BrowseFrame(st, Account.Player?.Track?.Uri, playing, Account.Player?.IsPlaying != true, shuffle, _hit, _hitArg, Toast);
     }
 
     public override async ValueTask OnFullscreenChangedAsync(bool fullscreen, CancellationToken cancellationToken)
@@ -669,7 +675,7 @@ public sealed class ShortcutInstance : SpotifyInstanceBase
         _fullscreen = fullscreen;
         if (!fullscreen)
         {
-            _overlay = null;
+            _browse = null;
             _back.Clear();
         }
         Context.RequestRender();
@@ -678,9 +684,9 @@ public sealed class ShortcutInstance : SpotifyInstanceBase
 
     public override async ValueTask OnTouchAsync(TouchEvent touch, CancellationToken cancellationToken)
     {
-        if (_overlay is not null)
+        if (_browse is not null)
         {
-            await OnListTouchAsync(touch).ConfigureAwait(false);
+            await OnBrowseTouchAsync(touch).ConfigureAwait(false);
             return;
         }
         switch (touch.Kind)
@@ -701,7 +707,7 @@ public sealed class ShortcutInstance : SpotifyInstanceBase
                 }
                 if (!await RequireAccountAsync().ConfigureAwait(false))
                     break;
-                // Como no Spotify: o botão verde toca/pausa; no resto do card abre a playlist/artista para escolher.
+                // Como no Spotify: o botão verde toca/pausa; no resto do card abre a playlist/artista.
                 var play = Renderer.ShortcutPlayRect(Context.PixelSize);
                 var margin = Math.Min(Context.PixelSize.Width, Context.PixelSize.Height) * 0.08f;
                 play.Inflate(margin, margin);
@@ -719,131 +725,233 @@ public sealed class ShortcutInstance : SpotifyInstanceBase
                                                  uri.Contains(":album:", StringComparison.Ordinal) ||
                                                  uri.Contains(":artist:", StringComparison.Ordinal);
 
+    private BrowseMode SavedMode(bool artist) =>
+        Enum.TryParse<BrowseMode>(artist ? Options.ArtistView : Options.View, out var mode) ? mode : artist ? BrowseMode.Grid : BrowseMode.List;
+
     private async Task OpenRootAsync(string uri)
     {
         if (!_fullscreen && await Context.RequestFullscreenAsync(true, Context.Stopping).ConfigureAwait(false))
             _fullscreen = true;
         _back.Clear();
-        var title = Options.Title ?? "Spotify";
-        if (uri.Contains(":artist:", StringComparison.Ordinal))
-        {
-            await ShowAsync(new OverlayState(OverlayKind.Browse, title, "Playlists, álbuns e singles", null, 0, null), async () =>
-            {
-                var page = await Account.GetArtistPageAsync(uri, title).ConfigureAwait(false);
-                return [new ListItem(uri, "Tocar " + title, Options.Shuffle ? "Aleatório" : "Mais ouvidas do artista", null, Kind: "playall"), .. page];
-            }).ConfigureAwait(false);
-        }
-        else
-        {
-            await OpenTracksAsync(uri, title, Options.ImageUrl, Options.Shuffle).ConfigureAwait(false);
-        }
+        _shuffle = Options.Shuffle;
+        await OpenAsync(uri, Options.Title ?? "Spotify", Options.ImageUrl).ConfigureAwait(false);
     }
 
-    private Task OpenTracksAsync(string contextUri, string title, string? image, bool shuffle)
+    private async Task OpenAsync(string uri, string title, string? image)
     {
-        var album = contextUri.Contains(":album:", StringComparison.Ordinal);
-        return ShowAsync(new OverlayState(OverlayKind.Browse, title, "Toque numa música para tocar", null, 0, null), async () =>
-        {
-            var tracks = await Account.GetTracksAsync(contextUri, image).ConfigureAwait(false);
-            var head = new List<ListItem>();
-            if (_back.Count > 0)
-                head.Add(new ListItem("", "Voltar para " + _back.Peek().Title, "", null, Kind: "back"));
-            head.Add(new ListItem(contextUri, album ? "Tocar o álbum" : "Tocar tudo",
-                $"{(SpotifyAccount.IsLiked(contextUri) ? "Todas as curtidas" : tracks.Count + " músicas")} · {(shuffle ? "aleatório" : "na ordem")}", null, Kind: "playall", Index: shuffle ? 1 : 0));
-            return [.. head, .. tracks];
-        });
-    }
-
-    private async Task ShowAsync(OverlayState loading, Func<Task<IReadOnlyList<ListItem>>> load)
-    {
-        _overlay = loading;
+        var artist = uri.Contains(":artist:", StringComparison.Ordinal);
+        var loading = new BrowseState(uri, title, image, null, null, Mode: SavedMode(artist));
+        _browse = loading;
         Context.RequestRender();
         try
         {
-            var items = await load().ConfigureAwait(false);
-            if (ReferenceEquals(_overlay, loading))
-                _overlay = loading with { Items = items };
+            var page = artist
+                ? await Account.GetArtistContextAsync(uri, title, image).ConfigureAwait(false)
+                : await Account.GetContextPageAsync(uri, title, image).ConfigureAwait(false);
+            if (ReferenceEquals(_browse, loading))
+                _browse = loading with { Page = page, Error = page is null ? "Não deu para abrir." : null };
         }
         catch (Exception ex)
         {
-            if (ReferenceEquals(_overlay, loading))
-                _overlay = loading with { Error = ex is SpotifyApiException ? ex.Message : "Não deu para carregar. Tente de novo." };
+            if (ReferenceEquals(_browse, loading))
+                _browse = loading with { Error = ex is SpotifyApiException ? ex.Message : "Não deu para carregar. Tente de novo." };
         }
         Context.RequestRender();
     }
 
     private async Task CloseAsync(string? toast)
     {
-        _overlay = null;
+        _browse = null;
         _back.Clear();
-        _listPressed = Hit.None;
-        _pressedRow = -1;
+        _hit = BrowseHit.None;
+        _hitArg = -1;
         if (_fullscreen && await Context.RequestFullscreenAsync(false, Context.Stopping).ConfigureAwait(false))
             _fullscreen = false;
         ShowToast(toast);
         Context.RequestRender();
     }
 
-    private async Task OnListTouchAsync(TouchEvent touch)
+    private BrowseLayout LayoutFor(BrowseState st)
     {
-        var overlay = _overlay!;
-        var layout = ListLayout.For(Context.PixelSize);
-        var (hit, row) = layout.HitTest(touch.X, touch.Y);
-        var count = overlay.Items?.Count ?? 0;
-        var pages = Math.Max(1, (count + layout.PerPage - 1) / layout.PerPage);
-        var index = overlay.Page * layout.PerPage + row;
-        var rowValid = hit == Hit.ListRow && overlay.Items is not null && index < count;
+        var items = BrowseLogic.Visible(st);
+        var current = Account.Player?.Track?.Uri;
+        var locate = current is not null && (st.Page?.Items.Any(i => i.Id == current) ?? false);
+        return BrowseLayout.For(Context.PixelSize, st, items.Count, locate);
+    }
+
+    private void Show(BrowseState st)
+    {
+        _browse = st;
+        Context.RequestRender();
+    }
+
+    private async Task OnBrowseTouchAsync(TouchEvent touch)
+    {
+        var st = _browse!;
+        var layout = LayoutFor(st);
+        var (hit, arg) = layout.HitTest(touch.X, touch.Y, st);
         switch (touch.Kind)
         {
             case TouchKind.PressStarted:
-                _listPressed = hit;
-                _pressedRow = rowValid ? row : -1;
+                (_hit, _hitArg) = (hit, arg);
                 Context.RequestRender();
-                break;
+                return;
             case TouchKind.PressEnded:
-                _listPressed = Hit.None;
-                _pressedRow = -1;
+                (_hit, _hitArg) = (BrowseHit.None, -1);
                 Context.RequestRender();
+                return;
+            case TouchKind.SwipeLeft or TouchKind.SwipeUp when st.Menu == BrowseMenu.None:
+                if (st.PageIndex < layout.Pages - 1)
+                    Show(st with { PageIndex = st.PageIndex + 1 });
+                return;
+            case TouchKind.SwipeRight or TouchKind.SwipeDown when st.Menu == BrowseMenu.None:
+                if (st.PageIndex > 0)
+                    Show(st with { PageIndex = st.PageIndex - 1 });
+                return;
+            case TouchKind.Tap or TouchKind.LongPress:
                 break;
-            case TouchKind.Tap when hit == Hit.ListClose:
+            default:
+                return;
+        }
+
+        switch (hit)
+        {
+            case BrowseHit.MenuOutside:
+                Show(st with { Menu = BrowseMenu.None });
+                break;
+            case BrowseHit.MenuItem:
+                await ChooseAsync(st, BrowseLogic.MenuOptions(st)[arg]).ConfigureAwait(false);
+                break;
+            case BrowseHit.Back:
+                if (_back.Count > 0)
+                    Show(_back.Pop());
+                else
+                    await CloseAsync(null).ConfigureAwait(false);
+                break;
+            case BrowseHit.Close:
                 await CloseAsync(null).ConfigureAwait(false);
                 break;
-            case TouchKind.Tap when hit == Hit.ListPrev:
-            case TouchKind.SwipeRight:
-                if (overlay.Page > 0)
-                    _overlay = overlay with { Page = overlay.Page - 1 };
-                Context.RequestRender();
+            case BrowseHit.Sort:
+                Show(st with { Menu = st.Menu == BrowseMenu.Sort ? BrowseMenu.None : BrowseMenu.Sort });
                 break;
-            case TouchKind.Tap when hit == Hit.ListNext:
-            case TouchKind.SwipeLeft:
-                if (overlay.Page < pages - 1)
-                    _overlay = overlay with { Page = overlay.Page + 1 };
-                Context.RequestRender();
+            case BrowseHit.Filter:
+                Show(st with { Menu = BrowseMenu.Filter });
                 break;
-            case TouchKind.Tap when rowValid:
-                var item = overlay.Items![index];
-                _pressedRow = -1;
-                switch (item.Kind)
+            case BrowseHit.View:
+                Show(st with { Menu = BrowseMenu.View });
+                break;
+            case BrowseHit.Prev when st.PageIndex > 0:
+                Show(st with { PageIndex = st.PageIndex - 1 });
+                break;
+            case BrowseHit.Next when st.PageIndex < layout.Pages - 1:
+                Show(st with { PageIndex = st.PageIndex + 1 });
+                break;
+            case BrowseHit.PageNum:
+                Show(st with { PageIndex = arg });
+                break;
+            case BrowseHit.Locate:
+                Locate(st);
+                break;
+            case BrowseHit.Shuffle:
+                await ToggleShuffleAsync(st).ConfigureAwait(false);
+                break;
+            case BrowseHit.Play:
+                await RunOnceAsync(async () => ShowToast(IsPlayingContext(st.Uri)
+                    ? await Account.PlayPauseAsync().ConfigureAwait(false)
+                    : await Account.PlayUriAsync(st.Uri, _shuffle).ConfigureAwait(false))).ConfigureAwait(false);
+                break;
+            case BrowseHit.Row:
+                var items = BrowseLogic.Visible(st);
+                var index = layout.Start(Math.Clamp(st.PageIndex, 0, layout.Pages - 1)) + arg;
+                if (index >= items.Count)
+                    break;
+                var item = items[index];
+                if (item.Kind is "album" or "playlist")
                 {
-                    case "back":
-                        _overlay = _back.Pop();
-                        Context.RequestRender();
-                        break;
-                    case "album" or "playlist":
-                        _back.Push(overlay);
-                        await OpenTracksAsync(item.Id, item.Title, item.ImageUrl, item.Kind == "playlist" && Options.Shuffle).ConfigureAwait(false);
-                        break;
-                    case "playall":
-                        await CloseAsync(null).ConfigureAwait(false); // fecha antes: toque duplo não manda duas vezes
-                        ShowToast(await Account.PlayUriAsync(item.Id, item.Index == 1 || (item.Index < 0 && Options.Shuffle)).ConfigureAwait(false));
-                        break;
-                    case "track":
-                        await CloseAsync(null).ConfigureAwait(false);
-                        ShowToast(item.Active ? "Já está tocando " + item.Title : await Account.PlayInContextAsync(item).ConfigureAwait(false));
-                        break;
+                    _back.Push(st);
+                    await OpenAsync(item.Id, item.Title, item.ImageUrl).ConfigureAwait(false);
+                }
+                else if (item.Kind == "track")
+                {
+                    await RunOnceAsync(async () => ShowToast(item.Id == Account.Player?.Track?.Uri
+                        ? await Account.PlayPauseAsync().ConfigureAwait(false)
+                        : await Account.PlayInContextAsync(item).ConfigureAwait(false))).ConfigureAwait(false);
                 }
                 break;
         }
+    }
+
+    /// <summary>Um comando por vez: dois toques rápidos não mandam duas vezes.</summary>
+    private async Task RunOnceAsync(Func<Task> action)
+    {
+        if (Interlocked.Exchange(ref _busy, 1) == 1)
+            return;
+        try
+        {
+            await action().ConfigureAwait(false);
+        }
+        finally
+        {
+            Volatile.Write(ref _busy, 0);
+            Context.RequestRender();
+        }
+    }
+
+    private async Task ChooseAsync(BrowseState st, BrowseOption option)
+    {
+        switch (st.Menu)
+        {
+            case BrowseMenu.Sort:
+                var sort = Enum.Parse<BrowseSort>(option.Key);
+                var desc = sort == st.Sort ? sort != BrowseSort.Custom && !st.Descending : BrowseLogic.DefaultDescending(sort);
+                Show(st with { Sort = sort, Descending = desc, PageIndex = 0, Menu = BrowseMenu.None });
+                break;
+            case BrowseMenu.Filter:
+                Show(st with { Filter = option.Key.Length == 0 ? null : option.Key, PageIndex = 0, Menu = BrowseMenu.None });
+                break;
+            case BrowseMenu.View:
+                var mode = Enum.Parse<BrowseMode>(option.Key);
+                // Mantém à vista mais ou menos as mesmas músicas ao trocar de modo.
+                var first = LayoutFor(st).Start(st.PageIndex);
+                var next = st with { Mode = mode, Menu = BrowseMenu.None, PageIndex = 0 };
+                var l = LayoutFor(next);
+                next = next with { PageIndex = first < l.FirstPage ? 0 : 1 + (first - l.FirstPage) / Math.Max(1, l.PerPage) };
+                Show(next);
+                await SaveAsync(st.Artist ? Options with { ArtistView = mode.ToString() } : Options with { View = mode.ToString() }).ConfigureAwait(false);
+                break;
+        }
+    }
+
+    /// <summary>Vai para a página da música tocando (tira o filtro se ela estiver escondida).</summary>
+    private void Locate(BrowseState st)
+    {
+        var current = Account.Player?.Track?.Uri;
+        var items = BrowseLogic.Visible(st);
+        if (items.All(i => i.Id != current))
+        {
+            st = st with { Filter = null };
+            items = BrowseLogic.Visible(st);
+        }
+        var index = items.ToList().FindIndex(i => i.Id == current);
+        if (index < 0)
+            return;
+        var l = LayoutFor(st with { PageIndex = 0 });
+        var page = index < l.FirstPage ? 0 : 1 + (index - l.FirstPage) / Math.Max(1, l.PerPage);
+        Show(st with { PageIndex = page });
+    }
+
+    private async Task ToggleShuffleAsync(BrowseState st)
+    {
+        if (IsPlayingContext(st.Uri))
+        {
+            await RunOnceAsync(async () => ShowToast(await Account.SetShuffleAsync(Account.Player?.Shuffle != true).ConfigureAwait(false))).ConfigureAwait(false);
+            _shuffle = Account.Player?.Shuffle == true;
+            return;
+        }
+        _shuffle = !_shuffle;
+        ShowToast(_shuffle ? "Vai tocar em ordem aleatória" : "Vai tocar na ordem");
+        Context.RequestRender();
+        await SaveAsync(Options with { Shuffle = _shuffle }).ConfigureAwait(false);
     }
 }
 

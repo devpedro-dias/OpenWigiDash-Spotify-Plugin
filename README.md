@@ -9,7 +9,7 @@ Plugin do Spotify para o painel WigiDash da G.SKILL, no
 | --- | --- |
 | Tocando agora | Capa, título, artista, barra de tempo (toque para pular), play/pausa, anterior/próxima, volume, aleatório, repetir, curtir, adicionar em playlist, letra, fila e aparelhos. Em tela cheia vira o player completo. Mostra e controla também o que toca no celular ou em outro aparelho |
 | Play/Pausa, Próxima, Anterior | Botões soltos, com a capa da música |
-| Atalho | Capa de uma playlist, álbum, artista ou música. O botão verde toca (de novo pausa); no resto do card abre a lista para escolher a música, ou as playlists, álbuns e singles do artista |
+| Atalho | Capa de uma playlist, álbum, artista, música ou das Músicas Curtidas. O botão verde toca (de novo pausa); no resto do card abre a tela da playlist como no Spotify (capa, cor da capa, lista numerada com álbum e duração), com ordenar, filtrar por artista, modos lista, compacta e capas, e páginas. No artista mostra playlists, álbuns e singles |
 | Aleatório | Liga e desliga a ordem aleatória |
 | Letra | Só a letra, sincronizada com a música (LRCLIB) |
 | Aparelhos | Mostra onde está tocando (este PC, celular, caixa, TV); toque para passar a música para outro aparelho |
