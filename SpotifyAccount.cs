@@ -336,6 +336,9 @@ public sealed class SpotifyAccount
             // Um comando chegou enquanto lia: esta leitura é de antes dele e desfaria o que o botão mostrou.
             if (Interlocked.Read(ref _commandSerial) == serial)
                 Player = player;
+            if (IsLiked(LastStartedUri) && player?.ContextUri is { } liked && !IsLiked(liked) &&
+                DateTimeOffset.UtcNow - _likedStartedAt < TimeSpan.FromSeconds(20))
+                LikedContextUri = liked;
         }
         catch (SpotifyApiException ex) when (ex.Status == 429)
         {
@@ -512,6 +515,42 @@ public sealed class SpotifyAccount
     /// <summary>O último atalho tocado. Artista não aparece como "contexto" no Spotify, então guardamos aqui.</summary>
     public string? LastStartedUri { get; private set; }
 
+    // ------------------------------------------------------------------ Músicas Curtidas
+
+    /// <summary>
+    /// "Músicas Curtidas" não é playlist para a API (não vem em me/playlists). O atalho guarda este endereço, que o app
+    /// do Spotify também abre; para tocar vira <c>spotify:user:&lt;id&gt;:collection</c>.
+    /// </summary>
+    public const string LikedUri = "spotify:collection:tracks";
+
+    public const string LikedImage = "https://misc.scdn.co/liked-songs/liked-songs-640.png";
+
+    /// <summary>
+    /// Tocando as Curtidas, o Spotify informa como contexto uma playlist própria de cada conta. O plugin aprende qual é
+    /// logo depois de mandar tocar, para marcar o atalho como "tocando".
+    /// </summary>
+    public string? LikedContextUri { get; private set; }
+
+    private DateTimeOffset _likedStartedAt;
+
+    public static bool IsLiked(string? uri) => uri == LikedUri || uri?.EndsWith(":collection", StringComparison.Ordinal) == true;
+
+    private async Task<string> UserIdAsync() =>
+        _userId ??= (await RequestAsync(HttpMethod.Get, "me", null).ConfigureAwait(false))?["id"]?.GetValue<string>()
+                    ?? throw new SpotifyApiException(404, "Não achei a sua conta no Spotify");
+
+    /// <summary>O endereço que a API aceita para tocar (as Curtidas viram o "collection" da conta).</summary>
+    private async Task<string> PlayableAsync(string uri)
+    {
+        if (!IsLiked(uri))
+            return uri;
+        _likedStartedAt = DateTimeOffset.UtcNow;
+        return $"spotify:user:{await UserIdAsync().ConfigureAwait(false)}:collection";
+    }
+
+    public ListItem LikedItem(int? count) => new(LikedUri, "Músicas Curtidas",
+        count is { } n ? $"Playlist · {n} músicas" : "Playlist", LikedImage, false, LikedUri);
+
     public async Task<string?> PlayUriAsync(string uri, bool shuffle)
     {
         LastStartedUri = uri;
@@ -519,11 +558,12 @@ public sealed class SpotifyAccount
             return "Conecte o Spotify na página do plugin";
         if (PremiumGate() is not null)
             return OpenInApp(uri);
-        var body = uri.StartsWith("spotify:track:", StringComparison.Ordinal) || uri.StartsWith("spotify:episode:", StringComparison.Ordinal)
-            ? new JsonObject { ["uris"] = new JsonArray(uri) }
-            : new JsonObject { ["context_uri"] = uri };
         var result = await RunAsync(async () =>
         {
+            var playable = await PlayableAsync(uri).ConfigureAwait(false);
+            var body = uri.StartsWith("spotify:track:", StringComparison.Ordinal) || uri.StartsWith("spotify:episode:", StringComparison.Ordinal)
+                ? new JsonObject { ["uris"] = new JsonArray(uri) }
+                : new JsonObject { ["context_uri"] = playable };
             string? deviceId = null;
             if (Player?.DeviceId is null)
                 deviceId = await WakeLocalDeviceAsync().ConfigureAwait(false);
@@ -755,8 +795,9 @@ public sealed class SpotifyAccount
             var deviceId = Player?.DeviceId;
             var query = deviceId is null ? "" : "?device_id=" + deviceId;
             var played = false;
-            if (item.Context is { } context && !context.Contains(":artist:", StringComparison.Ordinal))
+            if (item.Context is { } rawContext && !rawContext.Contains(":artist:", StringComparison.Ordinal))
             {
+                var context = await PlayableAsync(rawContext).ConfigureAwait(false);
                 try
                 {
                     await RequestAsync(HttpMethod.Put, "me/player/play" + query,
@@ -782,12 +823,27 @@ public sealed class SpotifyAccount
     /// </summary>
     public async Task<IReadOnlyList<ListItem>> GetTracksAsync(string contextUri, string? fallbackImage = null)
     {
+        var current = Player?.Track?.Uri;
+        var list = new List<ListItem>();
+        if (IsLiked(contextUri))
+        {
+            // As mais recentes primeiro, como no Spotify. Até 300.
+            for (var offset = 0; offset < 300; offset += 50)
+            {
+                var page = await RequestAsync(HttpMethod.Get, $"me/tracks?limit=50&offset={offset}", null).ConfigureAwait(false);
+                var items = page?["items"] as JsonArray ?? [];
+                foreach (var row in items)
+                    if (TrackItem(row?["track"], null, LikedUri, current) is { } item)
+                        list.Add(item);
+                if (items.Count < 50 || page?["next"] is null)
+                    break;
+            }
+            return list;
+        }
         var parts = contextUri.Split(':');
         if (parts.Length < 3)
             return [];
         var (type, id) = (parts[1], parts[2]);
-        var current = Player?.Track?.Uri;
-        var list = new List<ListItem>();
         if (type == "album")
         {
             var album = await RequestAsync(HttpMethod.Get, $"albums/{id}", null).ConfigureAwait(false);
@@ -906,6 +962,19 @@ public sealed class SpotifyAccount
             if (page["next"] is null)
                 break;
         }
+        if (!editableOnly)
+        {
+            // Para escolher atalho: as Curtidas primeiro, como na Sua Biblioteca do Spotify.
+            int? total = null;
+            try
+            {
+                total = (await RequestAsync(HttpMethod.Get, "me/tracks?limit=1", null).ConfigureAwait(false))?["total"]?.GetValue<int>();
+            }
+            catch (SpotifyApiException)
+            {
+            }
+            result.Insert(0, LikedItem(total));
+        }
         return result;
     }
 
@@ -931,6 +1000,8 @@ public sealed class SpotifyAccount
     /// <summary>Nome e capa de um link do Spotify (playlist, álbum, artista, música ou episódio) para o atalho.</summary>
     public async Task<ListItem?> ResolveAsync(string uri)
     {
+        if (IsLiked(uri))
+            return LikedItem(null);
         var parts = uri.Split(':');
         if (parts.Length < 3)
             return null;

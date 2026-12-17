@@ -17,6 +17,13 @@ public class LinkTests
     public void ParseLink(string text, string? expected) => Assert.Equal(expected, SpotifyAccount.ParseLink(text));
 
     [Theory]
+    [InlineData(SpotifyAccount.LikedUri, true)]
+    [InlineData("spotify:user:abc:collection", true)]
+    [InlineData("spotify:playlist:37i9dQZF1F5p3rmiWPIYgZ", false)]
+    [InlineData(null, false)]
+    public void Curtidas(string? uri, bool expected) => Assert.Equal(expected, SpotifyAccount.IsLiked(uri));
+
+    [Theory]
     [InlineData("https://spotify.link/C1CNjBeLV8b", true)]
     [InlineData("https://open.spotify.com/playlist/x", false)]
     [InlineData("spotify.link", false)]

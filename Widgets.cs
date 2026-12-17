@@ -639,7 +639,8 @@ public sealed class ShortcutInstance : SpotifyInstanceBase
     }
 
     private bool PlayingThis => Options.Uri is { } uri && Account.Player is { } p &&
-                                (p.ContextUri == uri || p.Track?.Uri == uri || (p.ContextUri is null && Account.LastStartedUri == uri));
+                                (p.ContextUri == uri || p.Track?.Uri == uri || (p.ContextUri is null && Account.LastStartedUri == uri) ||
+                                 (SpotifyAccount.IsLiked(uri) && p.ContextUri is not null && p.ContextUri == Account.LikedContextUri));
 
     public override ValueTask<WidgetFrame> RenderAsync(RenderReason reason, CancellationToken cancellationToken)
     {
@@ -714,7 +715,7 @@ public sealed class ShortcutInstance : SpotifyInstanceBase
         }
     }
 
-    private static bool CanBrowse(string uri) => uri.Contains(":playlist:", StringComparison.Ordinal) ||
+    private static bool CanBrowse(string uri) => SpotifyAccount.IsLiked(uri) || uri.Contains(":playlist:", StringComparison.Ordinal) ||
                                                  uri.Contains(":album:", StringComparison.Ordinal) ||
                                                  uri.Contains(":artist:", StringComparison.Ordinal);
 
@@ -748,7 +749,7 @@ public sealed class ShortcutInstance : SpotifyInstanceBase
             if (_back.Count > 0)
                 head.Add(new ListItem("", "Voltar para " + _back.Peek().Title, "", null, Kind: "back"));
             head.Add(new ListItem(contextUri, album ? "Tocar o álbum" : "Tocar tudo",
-                $"{tracks.Count} músicas · {(shuffle ? "aleatório" : "na ordem")}", null, Kind: "playall", Index: shuffle ? 1 : 0));
+                $"{(SpotifyAccount.IsLiked(contextUri) ? "Todas as curtidas" : tracks.Count + " músicas")} · {(shuffle ? "aleatório" : "na ordem")}", null, Kind: "playall", Index: shuffle ? 1 : 0));
             return [.. head, .. tracks];
         });
     }
