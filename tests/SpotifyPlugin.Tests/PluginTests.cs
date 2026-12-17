@@ -243,6 +243,19 @@ public class BrowseTests
         Assert.Equal(BrowseHit.MenuOutside, lm.HitTest(5, 580, menu).Hit);
     }
 
+    [Fact]
+    public void Paginas_pegam_toque_ate_a_borda_de_baixo()
+    {
+        var size = new PixelSize(1016, 592);
+        var st = State(Sample) with { PageIndex = 2 };
+        var l = BrowseLayout.For(size, st, 74, false);
+        foreach (var (rect, page) in l.PageButtons)
+            foreach (var y in new[] { (int)rect.Y, (int)(rect.Y + rect.Height / 2), 591 })
+                Assert.Equal((BrowseHit.PageNum, page), l.HitTest((int)(rect.X + rect.Width / 2), y, st));
+        Assert.Equal(BrowseHit.Prev, l.HitTest((int)l.Prev.X + 5, 590, st).Hit);
+        Assert.Equal(BrowseHit.Next, l.HitTest((int)l.Next.Right - 5, (int)l.Next.Y + 3, st).Hit);
+    }
+
     [Theory]
     [InlineData(BrowseMode.List, BrowseMenu.None)]
     [InlineData(BrowseMode.Compact, BrowseMenu.Filter)]

@@ -201,6 +201,7 @@ public sealed class BrowseLayout
     public RectangleF Next { get; private init; }
     public IReadOnlyList<(RectangleF Rect, int Page)> PageButtons { get; private init; } = [];
     public RectangleF Menu { get; private init; }
+    public float FooterTop { get; private init; }
     public IReadOnlyList<RectangleF> MenuRows { get; private init; } = [];
 
     public int Start(int page) => page <= 0 ? 0 : FirstPage + (page - 1) * PerPage;
@@ -227,7 +228,7 @@ public sealed class BrowseLayout
         var filter = new RectangleF(view.Left - 10 * s - 190 * s, ay + 10 * s, 190 * s, 32 * s);
         var sort = new RectangleF(filter.Left - 10 * s - 220 * s, ay + 10 * s, 220 * s, 32 * s);
 
-        var footerY = h - 8 * s - 40 * s;
+        var footerY = h - 14 * s - 48 * s;
         var columnsShown = st.Mode != BrowseMode.Grid && !st.Artist;
 
         List<RectangleF> CellsFor(bool withHeader)
@@ -263,8 +264,8 @@ public sealed class BrowseLayout
         var body = RectangleF.FromLTRB(pad, ay + 60 * s, w - pad, footerY - 6 * s);
 
         // Rodapé: "1–5 de 74" à esquerda e as páginas no meio (‹ 1 2 3 … ›).
-        var btn = 40 * s;
-        var gapB = 4 * s;
+        var btn = 48 * s;
+        var gapB = 6 * s;
         var page = Math.Clamp(st.PageIndex, 0, pages - 1);
         var from = Math.Max(0, Math.Min(page - 3, pages - 7));
         var to = Math.Min(pages - 1, from + 6);
@@ -304,7 +305,7 @@ public sealed class BrowseLayout
             Cover = cover, HeaderText = headerText, Play = play, Shuffle = shuffle, Locate = locateRect,
             Sort = sort, Filter = filter, View = view, Columns = columns, Body = body, Cells = current,
             FirstPage = first.Count, PerPage = rest.Count, Pages = pages,
-            Range = range, Prev = prev, Next = next, PageButtons = buttons, Menu = menu, MenuRows = menuRows,
+            Range = range, Prev = prev, Next = next, FooterTop = footerY, PageButtons = buttons, Menu = menu, MenuRows = menuRows,
         };
     }
 
@@ -329,17 +330,16 @@ public sealed class BrowseLayout
         for (var i = 0; i < Cells.Count; i++)
             if (Cells[i].Contains(x, y))
                 return (BrowseHit.Row, i);
-        if (Pages > 1)
+        if (Pages > 1 && y >= FooterTop - 12 * S)
         {
-            if (Grow(Prev, slack / 2).Contains(x, y)) return (BrowseHit.Prev, -1);
-            if (Grow(Next, slack / 2).Contains(x, y)) return (BrowseHit.Next, -1);
+            // Faixa de baixo até a borda da tela: vale o botão mais perto na horizontal (a borda do painel é menos precisa).
+            if (x < Prev.Right + 3 * S && x > Prev.Left - 60 * S) return (BrowseHit.Prev, -1);
+            if (x > Next.Left - 3 * S && x < Next.Right + 60 * S) return (BrowseHit.Next, -1);
             foreach (var (rect, page) in PageButtons)
-                if (Grow(rect, gapHalf()).Contains(x, y))
+                if (x >= rect.Left - 3 * S && x <= rect.Right + 3 * S)
                     return (BrowseHit.PageNum, page);
         }
         return (BrowseHit.None, -1);
-
-        float gapHalf() => 2 * S;
     }
 
     private static RectangleF Grow(RectangleF r, float by)
