@@ -24,6 +24,9 @@ public sealed record TrackMeta(IReadOnlyList<string> Artists, string Album, long
     string? Group = null, string? Date = null);
 
 /// <summary>Cabeçalho e itens de uma playlist, álbum, das Curtidas ou de um artista, como o Spotify mostra.</summary>
+/// <summary>Um lugar do "Salvar em": playlist (Id = id da playlist) ou as Curtidas.</summary>
+public sealed record SaveTarget(string Id, string Name, string Subtitle, string? ImageUrl, bool Liked = false);
+
 public sealed record ContextPage(string Label, string Title, string? Owner, string? Details, string? ImageUrl, int Total,
     IReadOnlyList<ListItem> Items, bool Artist = false);
 
@@ -1198,6 +1201,146 @@ public sealed class SpotifyAccount
                 await RequestAsync(HttpMethod.Post, $"playlists/{playlist.Id}/tracks", body).ConfigureAwait(false);
             }
         }, "Adicionada em " + playlist.Title).ConfigureAwait(false);
+    }
+
+    // ------------------------------------------------------------------ Salvar em (playlists e Curtidas)
+
+    /// <summary>Snapshot de cada playlist (muda quando ela muda) e as músicas dela, para não baixar de novo à toa.</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _snapshots = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string Snapshot, HashSet<string> Uris)> _playlistUris = new();
+
+    /// <summary>Onde dá para salvar: as Curtidas e as suas playlists (e as colaborativas), como no "Salvar em" do Spotify.</summary>
+    public async Task<IReadOnlyList<SaveTarget>> GetSaveTargetsAsync()
+    {
+        var me = await UserIdAsync().ConfigureAwait(false);
+        var list = new List<SaveTarget>();
+        int? liked = null;
+        try
+        {
+            liked = (await RequestAsync(HttpMethod.Get, "me/tracks?limit=1", null).ConfigureAwait(false))?["total"]?.GetValue<int>();
+        }
+        catch (SpotifyApiException)
+        {
+        }
+        list.Add(new SaveTarget(LikedUri, "Músicas Curtidas", liked is { } n ? Count(n) : "Playlist", LikedImage, Liked: true));
+        for (var offset = 0; offset < 500; offset += 50)
+        {
+            var page = await RequestAsync(HttpMethod.Get, $"me/playlists?limit=50&offset={offset}", null).ConfigureAwait(false);
+            if (page?["items"] is not JsonArray items || items.Count == 0)
+                break;
+            foreach (var p in items)
+            {
+                if (p?["id"]?.GetValue<string>() is not { } id)
+                    continue;
+                var owner = p["owner"]?["id"]?.GetValue<string>();
+                if (owner != me && p["collaborative"]?.GetValue<bool>() != true)
+                    continue;
+                if (p["snapshot_id"]?.GetValue<string>() is { } snapshot)
+                    _snapshots[id] = snapshot;
+                var count = (p["items"] ?? p["tracks"])?["total"]?.GetValue<int>() ?? 0;
+                list.Add(new SaveTarget(id, p["name"]?.GetValue<string>() ?? "(sem nome)", Count(count), PickImage(p["images"], 64)));
+            }
+            if (page["next"] is null)
+                break;
+        }
+        return list;
+
+        static string Count(int n) => n == 1 ? "1 música" : $"{n} músicas";
+    }
+
+    /// <summary>A música já está aí? Nas playlists, guarda a lista até ela mudar (o snapshot do Spotify diz quando).</summary>
+    public async Task<bool> ContainsAsync(SaveTarget target, string uri, bool fresh = false)
+    {
+        if (target.Liked)
+            return await IsLikedAsync(uri).ConfigureAwait(false) == true;
+        var snapshot = _snapshots.GetValueOrDefault(target.Id) ?? "";
+        if (!fresh && snapshot.Length > 0 && _playlistUris.TryGetValue(target.Id, out var cached) && cached.Snapshot == snapshot)
+            return cached.Uris.Contains(uri);
+        var (rows, _) = await PagedAsync(o => $"playlists/{target.Id}/items?limit=50&offset={o}&fields=total,items(item(uri),track(uri))", 50)
+            .ConfigureAwait(false);
+        var uris = rows.Select(r => (r?["item"] ?? r?["track"])?["uri"]?.GetValue<string>()).OfType<string>().ToHashSet();
+        _playlistUris[target.Id] = (snapshot, uris);
+        return uris.Contains(uri);
+    }
+
+    /// <summary>
+    /// Aplica o que mudou no "Salvar em": adiciona onde marcou e tira de onde desmarcou. Antes de adicionar confere de
+    /// novo (a playlist pode ter mudado no celular): música que já está não entra de novo.
+    /// </summary>
+    public async Task<string?> ApplySaveAsync(string uri, IReadOnlyList<(SaveTarget Target, bool Add)> changes)
+    {
+        if (changes.Count == 0)
+            return null;
+        var added = new List<string>();
+        var removed = new List<string>();
+        var skipped = 0;
+        var error = await RunAsync(async () =>
+        {
+            foreach (var (target, add) in changes)
+            {
+                if (target.Liked)
+                {
+                    await RequestAsync(add ? HttpMethod.Put : HttpMethod.Delete, "me/library?uris=" + Uri.EscapeDataString(uri), null).ConfigureAwait(false);
+                    if (Player?.Track?.Uri == uri)
+                    {
+                        _likedUri = uri;
+                        _liked = add;
+                    }
+                    (add ? added : removed).Add(target.Name);
+                    continue;
+                }
+                if (add && await ContainsAsync(target, uri, fresh: true).ConfigureAwait(false))
+                {
+                    skipped++;
+                    continue;
+                }
+                JsonNode? answer;
+                if (add)
+                    answer = await PlaylistEditAsync(HttpMethod.Post, target.Id, new JsonObject { ["uris"] = new JsonArray(uri) },
+                        new JsonObject { ["uris"] = new JsonArray(uri) }).ConfigureAwait(false);
+                else
+                    answer = await PlaylistEditAsync(HttpMethod.Delete, target.Id,
+                        new JsonObject { ["items"] = new JsonArray(new JsonObject { ["uri"] = uri }) },
+                        new JsonObject { ["tracks"] = new JsonArray(new JsonObject { ["uri"] = uri }) }).ConfigureAwait(false);
+                if (answer?["snapshot_id"]?.GetValue<string>() is { } snapshot)
+                {
+                    _snapshots[target.Id] = snapshot;
+                    if (_playlistUris.TryGetValue(target.Id, out var cached))
+                    {
+                        var set = new HashSet<string>(cached.Uris);
+                        if (add)
+                            set.Add(uri);
+                        else
+                            set.Remove(uri);
+                        _playlistUris[target.Id] = (snapshot, set);
+                    }
+                }
+                (add ? added : removed).Add(target.Name);
+            }
+        }, null).ConfigureAwait(false);
+        Changed?.Invoke();
+        var parts = new List<string>();
+        if (added.Count > 0)
+            parts.Add("Salva em " + (added.Count == 1 ? added[0] : $"{added.Count} lugares"));
+        if (removed.Count > 0)
+            parts.Add((parts.Count > 0 ? "tirada de " : "Tirada de ") + (removed.Count == 1 ? removed[0] : $"{removed.Count} lugares"));
+        if (skipped > 0 && added.Count == 0 && removed.Count == 0)
+            parts.Add("Ela já estava lá");
+        var done = string.Join(" e ", parts);
+        return error is null ? done : done.Length > 0 ? done + ". " + error : error;
+    }
+
+    /// <summary>Mudança numa playlist: rota nova (/items) e, se o Spotify não conhecer, a de antes (/tracks).</summary>
+    private async Task<JsonNode?> PlaylistEditAsync(HttpMethod method, string id, JsonNode body, JsonNode oldBody)
+    {
+        try
+        {
+            return await RequestAsync(method, $"playlists/{id}/items", body).ConfigureAwait(false);
+        }
+        catch (SpotifyApiException ex) when (ex.Status == 404)
+        {
+            return await RequestAsync(method, $"playlists/{id}/tracks", oldBody).ConfigureAwait(false);
+        }
     }
 
     /// <summary>A menor imagem com pelo menos <paramref name="min"/> px (o Spotify manda de 64 a 640).</summary>

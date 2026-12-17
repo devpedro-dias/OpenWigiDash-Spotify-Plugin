@@ -294,3 +294,52 @@ public class GestureTests
         Assert.Equal(BrowseGestureKind.Tap, BrowseGesture.Classify(0, 0, 0, 1f, TimeSpan.FromMilliseconds(800)));
     }
 }
+
+public class SaveTests
+{
+    private static readonly SaveTarget A = new("a", "Love Songs", "125 músicas", null);
+    private static readonly SaveTarget Bc = new("b", "Big Chilling", "209 músicas", null);
+
+    private static SaveState Empty() => new(Guid.NewGuid(), "spotify:track:x", "T", "A", null, [A, Bc],
+        new Dictionary<string, bool>(), new Dictionary<string, bool>());
+
+    [Fact]
+    public void Ja_esta_aparece_marcada_e_nao_vira_mudanca()
+    {
+        var st = Empty().WithHas("a", true).WithHas("b", false);
+        Assert.True(st.Checked("a"));
+        Assert.False(st.Checked("b"));
+        Assert.Empty(st.Changes());
+    }
+
+    [Fact]
+    public void Marcar_e_desmarcar_volta_ao_que_era()
+    {
+        var st = Empty().WithHas("a", true).WithHas("b", false);
+        var changed = st.Toggle("a").Toggle("b");
+        Assert.Equal([("a", false), ("b", true)], changed.Changes().Select(c => (c.Target.Id, c.Add)));
+        Assert.Empty(changed.Toggle("a").Toggle("b").Changes());
+    }
+
+    [Fact]
+    public void Marcou_antes_de_saber_e_ja_estava_la_nao_adiciona_de_novo()
+    {
+        var st = Empty().Toggle("a");
+        Assert.True(st.Checked("a"));
+        // Ainda conferindo: vale como "salvar aqui" (ao salvar, o plugin confere de novo e não duplica).
+        Assert.Equal([("a", true)], st.Changes().Select(c => (c.Target.Id, c.Add)));
+        Assert.Empty(st.WithHas("a", true).Changes());
+        Assert.Equal([("a", true)], st.WithHas("a", false).Changes().Select(c => (c.Target.Id, c.Add)));
+    }
+
+    [Fact]
+    public void Rodape_pega_toque_ate_a_borda()
+    {
+        var l = SaveLayout.For(new PixelSize(1016, 592), 30, 0);
+        Assert.Equal(SaveHit.Cancel, l.HitTest(40, 591).Hit);
+        Assert.Equal(SaveHit.Done, l.HitTest(1000, 590).Hit);
+        Assert.Equal((SaveHit.Row, 0), l.HitTest((int)(l.Rows[0].X + 20), (int)(l.Rows[0].Y + 20)));
+        foreach (var (rect, page) in l.PageButtons)
+            Assert.Equal((SaveHit.PageNum, page), l.HitTest((int)(rect.X + rect.Width / 2), 591));
+    }
+}
